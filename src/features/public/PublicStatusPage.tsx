@@ -4,6 +4,7 @@ import { fetchPublicPage } from '@/features/public/publicAPI'
 import { COMPONENT_STATUS_LABELS, INCIDENT_STATUS_LABELS } from '@/constants'
 import type { ComponentStatus, IncidentStatus } from '@/constants'
 import { Activity } from 'lucide-react'
+import { io } from 'socket.io-client'
 
 interface PublicComponent {
   id: number
@@ -56,28 +57,87 @@ function computeOverallStatus(components: PublicComponent[]) {
   return 'operational'
 }
 
+const socket = io(import.meta.env.VITE_SOCKET_URL, { autoConnect: false })
+
 export default function PublicStatusPage() {
   const { slug } = useParams()
-  const [data, setData] = useState<PublicPageData | null>(null)
+  const [page, setPage] = useState<PublicPageData['page'] | null>(null)
+  const [components, setComponents] = useState<PublicComponent[]>([])
+  const [incidents, setIncidents] = useState<PublicIncident[]>([])
+  const [isLive, setIsLive] = useState(false)
   const [isLoading, setIsLoading] = useState(true)
   const [notFound, setNotFound] = useState(false)
-  const [loadedAt] = useState(() => new Date())
 
   useEffect(() => {
+    let cancelled = false
+
     const load = async () => {
       try {
         const result = await fetchPublicPage(slug!)
-        setData(result)
+        if (cancelled) return
+
+        setPage(result.page)
+        setComponents(result.components)
+        setIncidents(result.incidents)
+
+        socket.connect()
+        socket.on('connect', () => {
+          setIsLive(true)
+          socket.emit('join', result.page.id)
+        })
+        socket.on('disconnect', () => setIsLive(false))
+
+        socket.on('component:updated', (data) => {
+          setComponents(prev =>
+            prev.map(c => c.id === data.componentId ? { ...c, status: data.status } : c)
+          )
+        })
+
+        socket.on('incident:created', (data) => {
+          setIncidents(prev => [{ ...data.incident, updates: [] }, ...prev])
+        })
+
+        socket.on('incident:updated', (data) => {
+          if (data.status === 'resolved') {
+            setIncidents(prev => prev.filter(i => i.id !== data.incidentId))
+          } else {
+            setIncidents(prev =>
+              prev.map(i => i.id === data.incidentId ? { ...i, status: data.status } : i)
+            )
+          }
+        })
+
+        socket.on('update:posted', (data) => {
+          setIncidents(prev =>
+            prev.map(i =>
+              i.id === data.incidentId
+                ? { ...i, updates: [...i.updates, data.update] }
+                : i
+            )
+          )
+        })
       } catch {
-        setNotFound(true)
+        if (!cancelled) setNotFound(true)
       } finally {
-        setIsLoading(false)
+        if (!cancelled) setIsLoading(false)
       }
     }
+
     load()
+
+    return () => {
+      cancelled = true
+      socket.off('connect')
+      socket.off('disconnect')
+      socket.off('component:updated')
+      socket.off('incident:created')
+      socket.off('incident:updated')
+      socket.off('update:posted')
+      socket.disconnect()
+    }
   }, [slug])
 
-  const overallStatus = data ? computeOverallStatus(data.components) : 'operational'
+  const overallStatus = computeOverallStatus(components)
 
   if (isLoading) return (
     <div className="flex h-screen items-center justify-center">
@@ -104,11 +164,7 @@ export default function PublicStatusPage() {
             <Activity className="h-5 w-5 text-indigo-600" />
             <span className="text-sm font-medium text-gray-500">StatusPage</span>
           </div>
-          <h1 className="text-3xl font-bold text-gray-900">{data?.page.name} Status</h1>
-          <p className="text-sm text-gray-400 mt-1">
-            Last updated · {loadedAt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })} at {loadedAt.toLocaleTimeString('en-US', { hour:
-             '2-digit', minute: '2-digit' })} UTC
-          </p>
+          <h1 className="text-3xl font-bold text-gray-900">{page?.name} Status</h1>
         </div>
 
         {/* Overall status banner */}
@@ -117,9 +173,11 @@ export default function PublicStatusPage() {
             <p className="font-semibold text-lg">{banner.label}</p>
             <p className="text-sm opacity-90">{banner.sub}</p>
           </div>
-          <span className="text-xs font-medium opacity-80 flex items-center gap-1">
-            <span className="h-2 w-2 rounded-full bg-white opacity-80 inline-block" /> Live
-          </span>
+          {isLive && (
+            <span className="text-xs font-medium opacity-80 flex items-center gap-1">
+              <span className="h-2 w-2 rounded-full bg-white opacity-80 inline-block" /> Live
+            </span>
+          )}
         </div>
 
         {/* Status legend */}
@@ -136,10 +194,10 @@ export default function PublicStatusPage() {
           <div className="px-5 py-3 border-b border-gray-100">
             <p className="text-xs font-semibold uppercase tracking-wider text-gray-400">Components</p>
           </div>
-          {data?.components.length === 0 ? (
+          {components.length === 0 ? (
             <p className="text-sm text-gray-400 text-center py-8">No components added yet.</p>
           ) : (
-            data?.components.map((comp) => (
+            components.map((comp) => (
               <div key={comp.id} className="flex items-center justify-between px-5 py-3 border-b border-gray-50 last:border-0">
                 <div className="flex items-center gap-3">
                   <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${componentDot[comp.status]}`} />
@@ -155,14 +213,14 @@ export default function PublicStatusPage() {
 
         {/* Active incidents */}
         <p className="text-xs font-semibold uppercase tracking-wider text-gray-400 mb-3">Active Incidents</p>
-        {data?.incidents.length === 0 ? (
+        {incidents.length === 0 ? (
           <div className="bg-white rounded-lg border border-gray-200 px-5 py-4 flex items-center gap-2">
             <span className="h-2.5 w-2.5 rounded-full bg-green-500" />
             <span className="text-sm text-gray-600">No active incidents</span>
           </div>
         ) : (
           <div className="space-y-4">
-            {data?.incidents.map((incident) => (
+            {incidents.map((incident) => (
               <div key={incident.id} className="bg-white rounded-lg border border-gray-200 px-5 py-4">
                 <div className="flex items-center justify-between mb-1">
                   <span className="font-semibold text-gray-900">{incident.title}</span>
